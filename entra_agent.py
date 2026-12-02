@@ -268,6 +268,58 @@ def check_admin_ca_coverage() -> dict:
     }
 
 
+def check_legacy_auth_blocked() -> dict:
+    """DETERMINISTIC CHECK: is legacy authentication blocked by Conditional Access?
+    A full block needs: state 'enabled' + grant 'block' + client apps covering BOTH
+    'exchangeActiveSync' and 'other' + all users + all apps."""
+    r = graph_get("/identity/conditionalAccess/policies"
+                  "?$select=displayName,state,conditions,grantControls")
+    if "error" in r:
+        return r
+
+    LEGACY = {"exchangeActiveSync", "other"}
+    candidates = []
+    for p in r["value"]:
+        cond = p.get("conditions") or {}
+        users = cond.get("users") or {}
+        apps = (cond.get("applications") or {}).get("includeApplications") or []
+        clients = set(cond.get("clientAppTypes") or [])
+        covered = LEGACY if "all" in clients else clients & LEGACY
+        blocks = "block" in ((p.get("grantControls") or {}).get("builtInControls") or [])
+        if not (blocks and covered and apps and apps != ["None"]):
+            continue  # this policy does not block any legacy protocol for any app
+
+        gaps = []
+        if p["state"] != "enabled":
+            gaps.append(f"state is '{p['state']}', so nothing is actually blocked")
+        missing = LEGACY - covered
+        if missing:
+            gaps.append(f"does not cover client app type(s): {', '.join(sorted(missing))}")
+        if "All" not in (users.get("includeUsers") or []):
+            gaps.append("does not target all users")
+        if "All" not in apps:
+            gaps.append("does not target all apps")
+        n_excl = sum(len(users.get(k) or []) for k in ("excludeUsers", "excludeGroups", "excludeRoles"))
+        if n_excl:
+            gaps.append(f"{n_excl} exclusion(s): verify they are only break-glass accounts")
+        candidates.append({"policy": p["displayName"], "state": p["state"], "gaps": gaps})
+
+    full = [c for c in candidates if not c["gaps"] or
+            all(g.endswith("break-glass accounts") for g in c["gaps"])]
+    enforced_partial = [c for c in candidates if c not in full and c["state"] == "enabled"]
+    verdict = ("BLOCKED" if full else "PARTIAL" if enforced_partial
+               else "NOT BLOCKED")
+    return {
+        "check": "Legacy authentication blocked by Conditional Access",
+        "verdict": verdict,
+        "method": "Computed in code. Requires an enabled block policy covering "
+                  "exchangeActiveSync and other, for all users and all apps.",
+        "policies_touching_legacy_auth": candidates,
+        "note": "Microsoft has also retired basic auth in many Exchange Online protocols "
+                "server-side; a CA block is still recommended as defence in depth.",
+    }
+
+
 # --- 2. The "menu" the model sees --------------------------------------------
 TOOLS = [
     {
@@ -336,6 +388,20 @@ TOOLS = [
                        "additionalProperties": False},
         "strict": True,
     },
+    {
+        "type": "function",
+        "name": "check_legacy_auth_blocked",
+        "description": (
+            "AUTHORITATIVE CHECK: computes whether legacy authentication (Exchange "
+            "ActiveSync and other old protocols such as IMAP, POP, SMTP AUTH) is blocked "
+            "by an enabled Conditional Access policy. Returns BLOCKED / PARTIAL / NOT "
+            "BLOCKED plus the gaps of each relevant policy. Always use this for questions "
+            "about legacy or basic authentication."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+        "strict": True,
+    },
 ]
 
 # --- 3. Allowlist: only these functions can ever run --------------------------
@@ -344,6 +410,7 @@ AVAILABLE = {
     "get_conditional_access_policies": get_conditional_access_policies,
     "get_mfa_registration": get_mfa_registration,
     "check_admin_ca_coverage": check_admin_ca_coverage,
+    "check_legacy_auth_blocked": check_legacy_auth_blocked,
 }
 
 # --- 4. Chat loop (same as time_agent.py) -------------------------------------
