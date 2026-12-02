@@ -320,6 +320,137 @@ def check_legacy_auth_blocked() -> dict:
     }
 
 
+# Fixed lists = "detection in code". Extend them as you learn (e.g. from EntraGoat).
+GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"  # Microsoft Graph, same in every tenant
+MICROSOFT_TENANT_ID = "f8cdef31-a31e-4b4a-93e4-5f571e91255a"  # owner of Microsoft first-party apps
+
+DANGEROUS_GRAPH_PERMISSIONS = {
+    "RoleManagement.ReadWrite.Directory": ("Critical", "can assign itself any directory role, incl. Global Administrator"),
+    "AppRoleAssignment.ReadWrite.All": ("Critical", "can grant itself any API permission"),
+    "Application.ReadWrite.All": ("Critical", "can add secrets to other apps and sign in as them"),
+    "UserAuthenticationMethod.ReadWrite.All": ("Critical", "can add sign-in methods (e.g. TAP) to admin accounts"),
+    "User-PasswordProfile.ReadWrite.All": ("Critical", "can reset user passwords"),
+    "Directory.ReadWrite.All": ("High", "can change most directory objects"),
+    "Policy.ReadWrite.ConditionalAccess": ("High", "can disable or weaken Conditional Access (MFA) policies"),
+    "Policy.ReadWrite.AuthenticationMethod": ("High", "can change which sign-in methods are allowed"),
+    "Policy.ReadWrite.PermissionGrant": ("High", "can change who may consent to app permissions"),
+    "Domain.ReadWrite.All": ("High", "can add or federate domains (authentication backdoor)"),
+    "User.ReadWrite.All": ("High", "can change any user's properties"),
+    "Group.ReadWrite.All": ("High", "can change groups, incl. memberships"),
+    "GroupMember.ReadWrite.All": ("High", "can add members to groups"),
+}
+
+PRIVILEGED_ROLES = {
+    "Global Administrator": "Critical",
+    "Privileged Role Administrator": "Critical",
+    "Privileged Authentication Administrator": "Critical",
+    "Application Administrator": "Critical",
+    "Cloud Application Administrator": "Critical",
+    "Hybrid Identity Administrator": "High",
+    "Security Administrator": "High",
+    "Conditional Access Administrator": "High",
+    "Authentication Administrator": "High",
+    "User Administrator": "High",
+    "Exchange Administrator": "High",
+    "Intune Administrator": "High",
+    "Groups Administrator": "High",
+    "Directory Writers": "High",
+    "Partner Tier2 Support": "High",
+}
+
+
+def check_privileged_service_principals() -> dict:
+    """DETERMINISTIC CHECK: service principals that hold a privileged directory role
+    or a dangerous Microsoft Graph application permission."""
+    flagged = {}  # sp id -> finding
+
+    def entry(sp_id):
+        if sp_id not in flagged:
+            flagged[sp_id] = {"sp_id": sp_id, "roles": [], "graph_permissions": []}
+        return flagged[sp_id]
+
+    # A) Privileged directory roles held by service principals
+    defs = graph_get("/roleManagement/directory/roleDefinitions?$select=id,displayName")
+    if "error" in defs:
+        return defs
+    role_name = {d["id"]: d["displayName"] for d in defs["value"]}
+    assignments = graph_get("/roleManagement/directory/roleAssignments"
+                            "?$select=principalId,roleDefinitionId")
+    if "error" in assignments:
+        return assignments
+    sp_cache = {}
+    for a in assignments["value"]:
+        name = role_name.get(a["roleDefinitionId"], "")
+        if name not in PRIVILEGED_ROLES:
+            continue
+        pid = a["principalId"]
+        if pid not in sp_cache:
+            sp_cache[pid] = "error" not in graph_get(f"/servicePrincipals/{pid}?$select=id")
+        if sp_cache[pid]:  # it is a service principal, not a user/group
+            entry(pid)["roles"].append({"role": name, "severity": PRIVILEGED_ROLES[name]})
+
+    # B) Dangerous Graph application permissions (one call lists all grants of Graph roles)
+    graph_sp = graph_get(f"/servicePrincipals(appId='{GRAPH_APP_ID}')?$select=id,appRoles")
+    if "error" in graph_sp:
+        return graph_sp
+    graph_sp = graph_sp["value"][0]
+    perm_name = {r["id"]: r["value"] for r in graph_sp.get("appRoles", [])}
+    grants = graph_get(f"/servicePrincipals/{graph_sp['id']}/appRoleAssignedTo"
+                       "?$select=principalId,principalType,appRoleId")
+    if "error" in grants:
+        return grants
+    for g in grants["value"]:
+        if g.get("principalType") != "ServicePrincipal":
+            continue
+        name = perm_name.get(g["appRoleId"], "")
+        if name in DANGEROUS_GRAPH_PERMISSIONS:
+            sev, why = DANGEROUS_GRAPH_PERMISSIONS[name]
+            entry(g["principalId"])["graph_permissions"].append(
+                {"permission": name, "severity": sev, "risk": why})
+
+    # C) Context per flagged SP: name, who owns the app, credentials
+    own_tenant = os.environ["PEARSON_TENANT_ID"]
+    findings = []
+    for sp_id, f in flagged.items():
+        sp = graph_get(f"/servicePrincipals/{sp_id}"
+                       "?$select=displayName,appId,appOwnerOrganizationId")
+        sp = sp["value"][0] if "value" in sp else {}
+        owner = sp.get("appOwnerOrganizationId")
+        f["name"] = sp.get("displayName")
+        f["appId"] = sp.get("appId")
+        f["owner"] = ("Microsoft (first-party)" if owner == MICROSOFT_TENANT_ID
+                      else "this tenant" if owner == own_tenant
+                      else "external organisation" if owner else "unknown")
+        if f["owner"] == "this tenant":  # credentials live on the app registration
+            app = graph_get(f"/applications(appId='{sp.get('appId')}')"
+                            "?$select=passwordCredentials,keyCredentials")
+            if "value" in app:
+                a = app["value"][0]
+                f["credentials"] = {
+                    "client_secrets": len(a.get("passwordCredentials") or []),
+                    "certificates": len(a.get("keyCredentials") or []),
+                    "secret_expiry_dates": sorted(p.get("endDateTime", "")[:10]
+                                                  for p in a.get("passwordCredentials") or []),
+                }
+        sev = [x["severity"] for x in f["roles"] + f["graph_permissions"]]
+        f["severity"] = "Critical" if "Critical" in sev else "High"
+        f["action"] = "Review"  # code cannot know business need; a human decides
+        findings.append(f)
+
+    findings.sort(key=lambda x: (x["severity"] != "Critical", x.get("name") or ""))
+    by_owner = {}  # counting is done in code: LLMs miscount
+    for f in findings:
+        by_owner[f["owner"]] = by_owner.get(f["owner"], 0) + 1
+    return {
+        "check": "Service principals with privileged roles or dangerous Graph permissions",
+        "count_by_owner": by_owner,
+        "method": "Computed in code against fixed lists of privileged roles and dangerous "
+                  "Microsoft Graph application permissions. Other APIs are not checked yet.",
+        "flagged": len(findings),
+        "findings": findings,
+    }
+
+
 # --- 2. The "menu" the model sees --------------------------------------------
 TOOLS = [
     {
@@ -402,6 +533,20 @@ TOOLS = [
                        "additionalProperties": False},
         "strict": True,
     },
+    {
+        "type": "function",
+        "name": "check_privileged_service_principals",
+        "description": (
+            "AUTHORITATIVE CHECK: finds service principals (apps) that hold a privileged "
+            "directory role or a dangerous Microsoft Graph application permission that "
+            "enables privilege escalation. Returns severity, the risk of each permission, "
+            "who owns the app, and its credentials. Always use this for questions about "
+            "overprivileged apps, service principals or escalation paths."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+        "strict": True,
+    },
 ]
 
 # --- 3. Allowlist: only these functions can ever run --------------------------
@@ -411,7 +556,36 @@ AVAILABLE = {
     "get_mfa_registration": get_mfa_registration,
     "check_admin_ca_coverage": check_admin_ca_coverage,
     "check_legacy_auth_blocked": check_legacy_auth_blocked,
+    "check_privileged_service_principals": check_privileged_service_principals,
 }
+
+# --- 3b. Code prints check results itself (the LLM can't drop or alter them) --
+def print_check_result(name: str, result: dict) -> None:
+    if not name.startswith("check_"):
+        return
+    print(f"  [code] ===== {result.get('check', name)} =====")
+    if "error" in result:
+        print(f"  [code] ERROR: {result['error']}")
+    elif name == "check_admin_ca_coverage":
+        for r in result["results"]:
+            print(f"  [code] {r['verdict']:<14} {r['admin']}")
+    elif name == "check_legacy_auth_blocked":
+        print(f"  [code] Verdict: {result['verdict']}")
+        for p in result["policies_touching_legacy_auth"]:
+            print(f"  [code]   {p['policy']} ({p['state']}): {'; '.join(p['gaps']) or 'no gaps'}")
+    elif name == "check_privileged_service_principals":
+        for i, f in enumerate(result["findings"], 1):
+            why = [r["role"] for r in f["roles"]] + [p["permission"] for p in f["graph_permissions"]]
+            print(f"  [code] SP-{i:02d} {f['severity']:<8} {f.get('name')!s:<45} owner: {f['owner']}")
+            print(f"  [code]        {', '.join(why)}")
+            if "credentials" in f:
+                c = f["credentials"]
+                print(f"  [code]        secrets: {c['client_secrets']} "
+                      f"(expiry {', '.join(c['secret_expiry_dates']) or '-'}), "
+                      f"certificates: {c['certificates']}")
+        print(f"  [code] Owners: {result.get('count_by_owner')}")
+    print("  [code] " + "=" * 40)
+
 
 # --- 4. Chat loop (same as time_agent.py) -------------------------------------
 history = []
@@ -440,6 +614,7 @@ while True:
             print(f"  [tool] {call.name}({args})")  # so you can SEE it happen
             func = AVAILABLE.get(call.name)
             result = func(**args) if func else {"error": f"Unknown tool: {call.name}"}
+            print_check_result(call.name, result)
             history.append({
                 "type": "function_call_output",
                 "call_id": call.call_id,
