@@ -588,42 +588,49 @@ def print_check_result(name: str, result: dict) -> None:
 
 
 # --- 4. Chat loop (same as time_agent.py) -------------------------------------
-history = []
+def main() -> None:
+    """Interactive chat. Runs only when the file is started directly
+    (python entra_agent.py), not when another script imports it."""
+    history = []
 
-while True:
-    user_input = input("You: ").strip()
-    if user_input.lower() in {"exit", "quit"}:
-        break
-    history.append({"role": "user", "content": user_input})
+    while True:
+        user_input = input("You: ").strip()
+        if user_input.lower() in {"exit", "quit"}:
+            break
+        history.append({"role": "user", "content": user_input})
 
-    for _ in range(MAX_TOOL_ROUNDS):
-        response = client.responses.create(
-            model=MODEL,
-            instructions=SYSTEM_PROMPT,
-            input=history,
-            tools=TOOLS,
-            store=False,
-        )
-        calls = [item for item in response.output if item.type == "function_call"]
-        if not calls:
-            break  # no tool needed, so the model gave its final answer
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = client.responses.create(
+                model=MODEL,
+                instructions=SYSTEM_PROMPT,
+                input=history,
+                tools=TOOLS,
+                store=False,
+            )
+            calls = [item for item in response.output if item.type == "function_call"]
+            if not calls:
+                break  # no tool needed, so the model gave its final answer
 
-        for call in calls:
-            history.append(call)  # remember what the model asked for
-            args = json.loads(call.arguments)
-            print(f"  [tool] {call.name}({args})")  # so you can SEE it happen
-            func = AVAILABLE.get(call.name)
-            result = func(**args) if func else {"error": f"Unknown tool: {call.name}"}
-            print_check_result(call.name, result)
-            history.append({
-                "type": "function_call_output",
-                "call_id": call.call_id,
-                "output": json.dumps(result),
-            })
-    else:
-        print("Agent: (stopped: too many tool calls)\n")
-        continue
+            for call in calls:
+                history.append(call)  # remember what the model asked for
+                args = json.loads(call.arguments)
+                print(f"  [tool] {call.name}({args})")  # so you can SEE it happen
+                func = AVAILABLE.get(call.name)
+                result = func(**args) if func else {"error": f"Unknown tool: {call.name}"}
+                print_check_result(call.name, result)
+                history.append({
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": json.dumps(result),
+                })
+        else:
+            print("Agent: (stopped: too many tool calls)\n")
+            continue
 
-    reply = response.output_text
-    history.append({"role": "assistant", "content": reply})
-    print(f"Agent: {reply}\n")
+        reply = response.output_text
+        history.append({"role": "assistant", "content": reply})
+        print(f"Agent: {reply}\n")
+
+
+if __name__ == "__main__":
+    main()
