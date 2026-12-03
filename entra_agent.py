@@ -181,6 +181,75 @@ def get_mfa_registration(admins_only: bool) -> dict:
     }
 
 
+# --- Admin CA coverage: pure logic (no Graph calls, so it can be tested) -------
+def _requires_mfa(p: dict) -> bool:
+    g = p.get("grantControls") or {}
+    return "mfa" in (g.get("builtInControls") or []) or bool(g.get("authenticationStrength"))
+
+
+def _match(p: dict, uid: str, role_ids: set) -> str:
+    """How one CA policy relates to one admin:
+    'excluded-user' / 'excluded-role' = explicitly excluded (keep as evidence!)
+    'yes' = targeted, 'unknown' = group-based (groups not readable), 'no' = not targeted."""
+    users = (p.get("conditions") or {}).get("users") or {}
+    if uid in (users.get("excludeUsers") or []):
+        return "excluded-user"
+    if role_ids & set(users.get("excludeRoles") or []):
+        return "excluded-role"
+    excl_groups = bool(users.get("excludeGroups"))
+    inc = users.get("includeUsers") or []
+    if "All" in inc or uid in inc or role_ids & set(users.get("includeRoles") or []):
+        return "unknown" if excl_groups else "yes"
+    if users.get("includeGroups"):
+        return "unknown"
+    return "no"
+
+
+def _full_coverage(p: dict) -> bool:
+    cond = p.get("conditions") or {}
+    apps = (cond.get("applications") or {}).get("includeApplications") or []
+    clients = set(cond.get("clientAppTypes") or [])
+    return "All" in apps and ("all" in clients or {"browser", "mobileAppsAndDesktopClients"} <= clients)
+
+
+def evaluate_admin(uid: str, upn: str, role_ids: set, policies: list) -> dict:
+    """Verdict for ONE admin against a list of CA policies (Graph format).
+    Every verdict comes with the policies that explain it, including exclusions."""
+    enforced, partial, report_only, unknown, excluded_by = [], [], [], [], []
+    for p in policies:
+        if not _requires_mfa(p):
+            continue
+        m = _match(p, uid, role_ids)
+        if m == "no":
+            continue  # policy does not target this admin at all
+        if m.startswith("excluded"):
+            excluded_by.append({
+                "policy": p["displayName"],
+                "state": p["state"],
+                "excluded_via": "user exclusion" if m == "excluded-user" else "role exclusion",
+            })
+            continue
+        if p["state"] != "enabled":
+            report_only.append(p["displayName"])
+        elif m == "unknown":
+            unknown.append(p["displayName"])
+        elif _full_coverage(p):
+            enforced.append(p["displayName"])
+        else:
+            partial.append(p["displayName"])
+    verdict = ("PROTECTED" if enforced else "PARTIAL" if partial
+               else "UNKNOWN" if unknown else "NOT PROTECTED")
+    return {
+        "admin": upn,
+        "verdict": verdict,
+        "enforced_policies_all_apps": enforced,
+        "enforced_policies_some_apps_only": partial,
+        "group_based_unverifiable": unknown,
+        "would_apply_but_not_enforced": report_only,
+        "excluded_by": excluded_by,
+    }
+
+
 def check_admin_ca_coverage() -> dict:
     """DETERMINISTIC CHECK (code decides, LLM only explains):
     for every admin user, is an ENABLED Conditional Access policy requiring MFA
@@ -206,62 +275,16 @@ def check_admin_ca_coverage() -> dict:
     if "error" in r:
         return r
 
-    def requires_mfa(p):
-        g = p.get("grantControls") or {}
-        return "mfa" in (g.get("builtInControls") or []) or bool(g.get("authenticationStrength"))
-
-    def match(p, uid, role_ids):
-        """Return 'yes', 'no' or 'unknown' (group-based, groups not readable)."""
-        users = (p.get("conditions") or {}).get("users") or {}
-        if uid in (users.get("excludeUsers") or []) or role_ids & set(users.get("excludeRoles") or []):
-            return "no"
-        excl_groups = bool(users.get("excludeGroups"))
-        inc = users.get("includeUsers") or []
-        if "All" in inc or uid in inc or role_ids & set(users.get("includeRoles") or []):
-            return "unknown" if excl_groups else "yes"
-        if users.get("includeGroups"):
-            return "unknown"
-        return "no"
-
-    def full_coverage(p):
-        cond = p.get("conditions") or {}
-        apps = (cond.get("applications") or {}).get("includeApplications") or []
-        clients = set(cond.get("clientAppTypes") or [])
-        return "All" in apps and ("all" in clients or {"browser", "mobileAppsAndDesktopClients"} <= clients)
-
-    # 3. Verdict per admin
-    results = []
-    for uid, info in admins.items():
-        enforced, partial, report_only, unknown = [], [], [], []
-        for p in r["value"]:
-            if not requires_mfa(p):
-                continue
-            m = match(p, uid, info["role_ids"])
-            if m == "no":
-                continue
-            if p["state"] != "enabled":
-                report_only.append(p["displayName"])
-            elif m == "unknown":
-                unknown.append(p["displayName"])
-            elif full_coverage(p):
-                enforced.append(p["displayName"])
-            else:
-                partial.append(p["displayName"])
-        verdict = ("PROTECTED" if enforced else "PARTIAL" if partial
-                   else "UNKNOWN" if unknown else "NOT PROTECTED")
-        results.append({
-            "admin": info["upn"],
-            "verdict": verdict,
-            "enforced_policies_all_apps": enforced,
-            "enforced_policies_some_apps_only": partial,
-            "group_based_unverifiable": unknown,
-            "would_apply_but_not_enforced": report_only,
-        })
+    # 3. Verdict per admin (pure function, see evaluate_admin)
+    results = [evaluate_admin(uid, info["upn"], info["role_ids"], r["value"])
+               for uid, info in admins.items()]
     return {
         "check": "Admin users covered by an ENABLED Conditional Access policy requiring MFA",
-        "method": "Computed in code from role assignments and CA policies. Service principals "
-                  "are out of scope (CA for users does not apply to them). Group-based "
-                  "targeting cannot be verified without group read permission.",
+        "method": "Computed in code from role assignments and CA policies. Each verdict lists "
+                  "the policies behind it, including policies that EXCLUDE the admin "
+                  "(excluded_by). Service principals are out of scope (CA for users does not "
+                  "apply to them). Group-based targeting cannot be verified without group "
+                  "read permission.",
         "admins_checked": len(results),
         "not_protected": sum(1 for x in results if x["verdict"] == "NOT PROTECTED"),
         "results": results,
@@ -569,6 +592,14 @@ def print_check_result(name: str, result: dict) -> None:
     elif name == "check_admin_ca_coverage":
         for r in result["results"]:
             print(f"  [code] {r['verdict']:<14} {r['admin']}")
+            for label, key in (("enforced (all apps)", "enforced_policies_all_apps"),
+                               ("enforced (some apps)", "enforced_policies_some_apps_only"),
+                               ("group-based, unverified", "group_based_unverifiable"),
+                               ("applies, NOT enforced", "would_apply_but_not_enforced")):
+                if r[key]:
+                    print(f"  [code]        {label}: {', '.join(r[key])}")
+            for e in r["excluded_by"]:
+                print(f"  [code]        EXCLUDED by: {e['policy']} ({e['state']}, {e['excluded_via']})")
     elif name == "check_legacy_auth_blocked":
         print(f"  [code] Verdict: {result['verdict']}")
         for p in result["policies_touching_legacy_auth"]:
