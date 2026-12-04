@@ -234,6 +234,23 @@ REMEDIATION = {
             "the policy to On.",
         ],
     },
+    "security_defaults_not_replaced": {
+        "why": "Security Defaults are Microsoft's free baseline (MFA, legacy auth block). "
+               "Switching them off is correct in a Conditional Access tenant, but only if CA "
+               "rebuilds every protection. Otherwise the tenant is weaker than a free tenant.",
+        "depends_on": "Fix the linked findings in their own order (admin MFA registration "
+                      "comes before enforcing the admin MFA policy).",
+        "steps": [
+            "For each gap listed by this check, apply the fix of the linked check "
+            "(check_admin_ca_coverage, check_legacy_auth_blocked) or create the missing "
+            "policy (MFA for all users, all resources).",
+            "Use the Microsoft policy templates or Microsoft-managed policies as a starting "
+            "point; start every new policy in report-only.",
+            "Do not try to re-enable Security Defaults: Entra blocks it while CA policies are "
+            "in use, and it allows no break-glass exclusions.",
+            "Document why Security Defaults are off and who owns the replacing CA policies.",
+        ],
+    },
     "privileged_service_principal": {
         "why": "Apps cannot do MFA. Anyone who obtains the app's credential, or controls "
                "the external vendor, gets these rights.",
@@ -425,6 +442,85 @@ def check_legacy_auth_blocked() -> dict:
         "note": "Microsoft has also retired basic auth in many Exchange Online protocols "
                 "server-side; a CA block is still recommended as defence in depth.",
     }
+
+
+# --- Security Defaults: pure logic (no Graph calls, so it can be tested) ------
+def evaluate_baseline(sd_enabled: bool, policies: list,
+                      admin_verdicts: list | None, legacy_verdict: str | None) -> dict:
+    """Is the Security Defaults baseline in place, either by Security Defaults itself or
+    rebuilt with Conditional Access? admin_verdicts / legacy_verdict come from the other
+    two checks; None means that check failed (status 'unknown', never 'covered')."""
+    if sd_enabled:
+        return {"verdict": "ENABLED", "severity": None, "baseline": [], "gaps": [],
+                "remediation_keys": [],
+                "note": "Security Defaults are on. Fine for tenants without CA; they allow "
+                        "no exclusions (no break-glass accounts)."}
+
+    enabled = [p for p in policies if p.get("state") == "enabled"]
+    if not enabled:
+        return {"verdict": "NO BASELINE", "severity": "Critical", "baseline": [],
+                "gaps": ["Security Defaults are off and no Conditional Access policy is "
+                         "enabled (report-only policies protect nobody)."],
+                "remediation_keys": ["security_defaults_not_replaced"]}
+
+    def status(ok):
+        return "unknown" if ok is None else "covered" if ok else "gap"
+
+    admin_ok = None if admin_verdicts is None else (
+        bool(admin_verdicts) and all(v == "PROTECTED" for v in admin_verdicts))
+    legacy_ok = None if legacy_verdict is None else legacy_verdict == "BLOCKED"
+    all_users_mfa = [p["displayName"] for p in enabled if _requires_mfa(p)
+                     and "All" in (((p.get("conditions") or {}).get("users") or {})
+                                   .get("includeUsers") or [])
+                     and _full_coverage(p)]
+
+    baseline = [
+        {"protection": "MFA for admins", "status": status(admin_ok),
+         "evidence": "see check_admin_ca_coverage"},
+        {"protection": "Block legacy authentication", "status": status(legacy_ok),
+         "evidence": f"check_legacy_auth_blocked verdict: {legacy_verdict or 'check failed'}"},
+        {"protection": "MFA for all users, all apps", "status": status(bool(all_users_mfa)),
+         "evidence": ", ".join(all_users_mfa) or "no enabled policy requires MFA for "
+                     "All users + All apps"},
+    ]
+    gaps = [b["protection"] for b in baseline if b["status"] != "covered"]
+    verdict = "REPLACED BY CA" if not gaps else "GAPS"
+    return {"verdict": verdict, "severity": "High" if gaps else None,
+            "baseline": baseline, "gaps": gaps,
+            "remediation_keys": ["security_defaults_not_replaced"] if gaps else []}
+
+
+def check_security_defaults() -> dict:
+    """DETERMINISTIC CHECK: Security Defaults state, and if off, whether Conditional
+    Access replaces their baseline protections."""
+    sd = graph_get("/policies/identitySecurityDefaultsEnforcementPolicy"
+                   "?$select=isEnabled")
+    if "error" in sd:
+        return sd
+    sd_enabled = bool(sd["value"][0].get("isEnabled"))
+
+    r = graph_get("/identity/conditionalAccess/policies"
+                  "?$select=displayName,state,conditions,grantControls")
+    if "error" in r:
+        return r
+
+    # Reuse the other checks' verdicts (each fetches its own data for now;
+    # task 7's snapshot will make all checks read the same data).
+    admin, legacy = check_admin_ca_coverage(), check_legacy_auth_blocked()
+    admin_verdicts = None if "error" in admin else [x["verdict"] for x in admin["results"]]
+    legacy_verdict = None if "error" in legacy else legacy["verdict"]
+
+    result = evaluate_baseline(sd_enabled, r["value"], admin_verdicts, legacy_verdict)
+    result.update({
+        "check": "Security Defaults, or a Conditional Access replacement for them",
+        "security_defaults_enabled": sd_enabled,
+        "method": "Computed in code. Security Defaults and CA are mutually exclusive, so "
+                  "'off' is only a finding if enabled CA policies do not rebuild the "
+                  "baseline. Not checked: MFA registration campaign, device code flow "
+                  "blocking, Azure management protection beyond 'All apps'.",
+        "remediation": {k: REMEDIATION[k] for k in result["remediation_keys"]},
+    })
+    return result
 
 
 # Fixed lists = "detection in code". Extend them as you learn (e.g. from EntraGoat).
@@ -644,6 +740,20 @@ TOOLS = [
     },
     {
         "type": "function",
+        "name": "check_security_defaults",
+        "description": (
+            "AUTHORITATIVE CHECK: shows whether Security Defaults are on, and if they are "
+            "off, whether enabled Conditional Access policies replace each baseline "
+            "protection (admin MFA, legacy auth block, MFA for all users). Returns ENABLED / "
+            "REPLACED BY CA / GAPS / NO BASELINE. Always use this for questions about "
+            "Security Defaults or the tenant's baseline protection."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "type": "function",
         "name": "check_privileged_service_principals",
         "description": (
             "AUTHORITATIVE CHECK: finds service principals (apps) that hold a privileged "
@@ -665,6 +775,7 @@ AVAILABLE = {
     "get_mfa_registration": get_mfa_registration,
     "check_admin_ca_coverage": check_admin_ca_coverage,
     "check_legacy_auth_blocked": check_legacy_auth_blocked,
+    "check_security_defaults": check_security_defaults,
     "check_privileged_service_principals": check_privileged_service_principals,
 }
 
@@ -690,6 +801,13 @@ def print_check_result(name: str, result: dict) -> None:
         print(f"  [code] Verdict: {result['verdict']}  Severity: {result['severity'] or '-'}")
         for p in result["policies_touching_legacy_auth"]:
             print(f"  [code]   {p['policy']} ({p['state']}): {'; '.join(p['gaps']) or 'no gaps'}")
+    elif name == "check_security_defaults":
+        print(f"  [code] Security Defaults enabled: {result['security_defaults_enabled']}")
+        print(f"  [code] Verdict: {result['verdict']}  Severity: {result['severity'] or '-'}")
+        for b in result["baseline"]:
+            print(f"  [code]   {b['status'].upper():<8} {b['protection']}  ({b['evidence']})")
+        if result["verdict"] == "NO BASELINE":
+            print(f"  [code]   {result['gaps'][0]}")
     elif name == "check_privileged_service_principals":
         for i, f in enumerate(result["findings"], 1):
             why = [r["role"] for r in f["roles"]] + [p["permission"] for p in f["graph_permissions"]]
