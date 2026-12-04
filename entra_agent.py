@@ -251,6 +251,24 @@ REMEDIATION = {
             "Document why Security Defaults are off and who owns the replacing CA policies.",
         ],
     },
+    "privileged_group": {
+        "why": "Every member of the group holds the group's role. Owners of a role-assignable "
+               "group can manage its membership, so a phished owner can add themselves and "
+               "become an admin. The audit log shows 'Add member to group', not a role "
+               "assignment, so role-assignment alerts miss it.",
+        "depends_on": None,
+        "steps": [
+            "Treat every member as a holder of the group's role: confirm each one needs it "
+            "and is covered by the admin MFA policy.",
+            "Review the owners. Remove owners who do not need to manage who holds the role; "
+            "owning the group means being able to grant the role.",
+            "Use PIM for Groups so membership and ownership are eligible (just-in-time) and "
+            "need approval.",
+            "Alert on 'Add member to group' for role-assignable groups, especially when the "
+            "actor adds themselves.",
+            "Include these groups (members and owners) in a regular access review.",
+        ],
+    },
     "privileged_service_principal": {
         "why": "Apps cannot do MFA. Anyone who obtains the app's credential, or controls "
                "the external vendor, gets these rights.",
@@ -523,6 +541,87 @@ def check_security_defaults() -> dict:
     return result
 
 
+# --- Privileged groups: pure logic (no Graph calls, so it can be tested) -------
+def _principal(obj: dict) -> dict:
+    """Short form of a member/owner in Graph format (directoryObject with @odata.type)."""
+    kind = (obj.get("@odata.type") or "#microsoft.graph.unknown").split(".")[-1]
+    return {"id": obj.get("id"), "type": kind, "name": obj.get("displayName"),
+            "upn": obj.get("userPrincipalName")}
+
+
+def evaluate_privileged_group(group: dict, roles: list, members: list, owners: list) -> dict:
+    """Finding for ONE group that holds directory roles. roles = role display names.
+    Escalation path = an owner who is NOT a member: they can add themselves."""
+    role_list = [{"role": r, "severity": PRIVILEGED_ROLES.get(r, "Medium")} for r in roles]
+    sev = [x["severity"] for x in role_list]
+    severity = "Critical" if "Critical" in sev else "High" if "High" in sev else "Medium"
+    member_ids = {m.get("id") for m in members}
+    owner_list = [{**_principal(o), "is_member": o.get("id") in member_ids} for o in owners]
+    paths = [f"{o['name'] or o['id']} owns the group and can add themselves -> "
+             f"{', '.join(roles)}" for o in owner_list if not o["is_member"]]
+    return {
+        "group": group.get("displayName"),
+        "group_id": group.get("id"),
+        "role_assignable": group.get("isAssignableToRole"),
+        "roles": role_list,
+        "severity": severity,
+        "action": "Review",  # code cannot know business need; a human decides
+        "members": [_principal(m) for m in members],
+        "member_count": len(members),
+        "owners": owner_list,
+        "escalation_paths": paths,
+        "remediation_keys": ["privileged_group"],
+    }
+
+
+def check_privileged_groups() -> dict:
+    """DETERMINISTIC CHECK: groups that hold directory roles. Members = hidden role
+    holders; owners who are not members = privilege escalation path."""
+    defs = graph_get("/roleManagement/directory/roleDefinitions?$select=id,displayName")
+    if "error" in defs:
+        return defs
+    role_name = {d["id"]: d["displayName"] for d in defs["value"]}
+    assignments = graph_get("/roleManagement/directory/roleAssignments"
+                            "?$select=principalId,roleDefinitionId")
+    if "error" in assignments:
+        return assignments
+
+    roles_by_principal = {}
+    for a in assignments["value"]:
+        roles_by_principal.setdefault(a["principalId"], []).append(
+            role_name.get(a["roleDefinitionId"], f"unknown role {a['roleDefinitionId']}"))
+
+    findings = []
+    for pid, roles in roles_by_principal.items():
+        g = graph_get(f"/groups/{pid}?$select=id,displayName,isAssignableToRole")
+        if "error" in g:
+            if "HTTP 404" in g["error"]:
+                continue  # not a group (user or service principal)
+            return g  # e.g. 403: fail closed instead of silently skipping groups
+        members = graph_get(f"/groups/{pid}/members?$select=id,displayName,userPrincipalName")
+        owners = graph_get(f"/groups/{pid}/owners?$select=id,displayName,userPrincipalName")
+        for r in (members, owners):
+            if "error" in r:
+                return r
+        findings.append(evaluate_privileged_group(g["value"][0], sorted(set(roles)),
+                                                  members["value"], owners["value"]))
+
+    findings.sort(key=lambda f: (f["severity"] != "Critical", f["group"] or ""))
+    return {
+        "check": "Groups that hold directory roles (hidden role holders, owner escalation)",
+        "method": "Computed in code from active role assignments, group members and owners. "
+                  "Not checked: PIM-eligible (not yet active) group assignments, groups used "
+                  "in CA exclusions, service principal owners (not listed by Graph v1.0). "
+                  "Group members are listed here but not yet evaluated by "
+                  "check_admin_ca_coverage.",
+        "groups_with_roles": len(findings),
+        "escalation_paths": sum(len(f["escalation_paths"]) for f in findings),
+        "findings": findings,
+        "remediation": ({"privileged_group": REMEDIATION["privileged_group"]}
+                        if findings else {}),
+    }
+
+
 # Fixed lists = "detection in code". Extend them as you learn (e.g. from EntraGoat).
 GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"  # Microsoft Graph, same in every tenant
 MICROSOFT_TENANT_ID = "f8cdef31-a31e-4b4a-93e4-5f571e91255a"  # owner of Microsoft first-party apps
@@ -754,6 +853,20 @@ TOOLS = [
     },
     {
         "type": "function",
+        "name": "check_privileged_groups",
+        "description": (
+            "AUTHORITATIVE CHECK: finds groups that hold Microsoft Entra directory roles, "
+            "lists their members (who hold the role through the group) and owners, and "
+            "flags owners who are not members as privilege escalation paths (an owner can "
+            "add themselves). Always use this for questions about groups with admin roles, "
+            "group owners or group-based escalation."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "type": "function",
         "name": "check_privileged_service_principals",
         "description": (
             "AUTHORITATIVE CHECK: finds service principals (apps) that hold a privileged "
@@ -776,6 +889,7 @@ AVAILABLE = {
     "check_admin_ca_coverage": check_admin_ca_coverage,
     "check_legacy_auth_blocked": check_legacy_auth_blocked,
     "check_security_defaults": check_security_defaults,
+    "check_privileged_groups": check_privileged_groups,
     "check_privileged_service_principals": check_privileged_service_principals,
 }
 
@@ -808,6 +922,22 @@ def print_check_result(name: str, result: dict) -> None:
             print(f"  [code]   {b['status'].upper():<8} {b['protection']}  ({b['evidence']})")
         if result["verdict"] == "NO BASELINE":
             print(f"  [code]   {result['gaps'][0]}")
+    elif name == "check_privileged_groups":
+        if not result["findings"]:
+            print("  [code] No group holds a directory role (active assignments).")
+        for i, f in enumerate(result["findings"], 1):
+            roles = ", ".join(r["role"] for r in f["roles"])
+            print(f"  [code] GRP-{i:02d} {f['severity']:<8} {f['group']}  "
+                  f"(role-assignable: {f['role_assignable']})")
+            print(f"  [code]        roles: {roles}")
+            print(f"  [code]        members ({f['member_count']}): "
+                  f"{', '.join(m['upn'] or m['name'] or m['id'] for m in f['members']) or '-'}")
+            print(f"  [code]        owners: "
+                  f"{', '.join(o['upn'] or o['name'] or o['id'] for o in f['owners']) or '-'}")
+            for p in f["escalation_paths"]:
+                print(f"  [code]        ESCALATION: {p}")
+        print(f"  [code] Groups with roles: {result['groups_with_roles']}  "
+              f"Escalation paths: {result['escalation_paths']}")
     elif name == "check_privileged_service_principals":
         for i, f in enumerate(result["findings"], 1):
             why = [r["role"] for r in f["roles"]] + [p["permission"] for p in f["graph_permissions"]]
