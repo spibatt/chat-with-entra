@@ -60,4 +60,12 @@ r4 = evaluate_admin(MOD, "mod", {GA}, p4)
 check("4  excluded + covered elsewhere", r4, "PROTECTED",
       [{"policy": "Require MFA for admins", "state": "enabled", "excluded_via": "user exclusion"}])
 
+# Case 5: severity and remediation keys come from code
+r = evaluate_admin(MOD, "mod", {GA}, p1)
+assert r["severity"] == "Critical" and r["remediation_keys"] == ["admin_mfa_not_enforced", "admin_excluded"], r
+r = evaluate_admin(ALLAN, "allan", {GA}, p1)
+assert r["severity"] is None and r["remediation_keys"] == [], r
+assert r4["remediation_keys"] == ["admin_excluded"], r4  # protected, but exclusion still needs review
+print("PASS  5  severity + remediation keys")
+
 print("\nAll tests passed.")
