@@ -51,7 +51,12 @@ def rest(method, url, params=None, body=None):
 
 
 def current_account():
-    acct = az("account", "show")
+    try:
+        acct = az("account", "show")
+    except AzError:
+        print("Not signed in (or no subscription selected). Sign in first, then re-run:\n"
+              "  az login --tenant <your-tenant>.onmicrosoft.com --use-device-code --allow-no-subscriptions")
+        sys.exit(1)
     return acct.get("tenantId"), (acct.get("user") or {}).get("name")
 
 
@@ -130,9 +135,17 @@ def plan_restore(before, now):
     """Pure function: compare states, return a list of actions. Tested offline."""
     actions = []
 
-    # 1. authorizationPolicy: put back every field we saved that differs now
+    # 1. authorizationPolicy: put back every field we saved that differs now.
+    #    List-valued fields (e.g. permissionGrantPoliciesAssigned) are sets:
+    #    compare them order-insensitively so a reordered list isn't a false diff.
     b, n = before["defaultUserRolePermissions"], now["defaultUserRolePermissions"]
-    fields = {k: b[k] for k in b if n.get(k) != b[k]}
+
+    def differs(bv, nv):
+        if isinstance(bv, list) and isinstance(nv, list):
+            return sorted(bv) != sorted(nv)
+        return bv != nv
+
+    fields = {k: b[k] for k in b if differs(b[k], n.get(k))}
     if fields:
         actions.append(("patch_policy", fields))
 
