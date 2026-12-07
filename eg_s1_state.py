@@ -46,7 +46,7 @@ def rest(method, url, params=None, body=None):
     if params:
         args += ["--url-parameters", params]
     if body is not None:
-        args += ["--body", json.dumps(body)]
+        args += ["--headers", "Content-Type=application/json", "--body", json.dumps(body)]
     return az(*args)
 
 
