@@ -361,6 +361,26 @@ REMEDIATION = {
             "Monitor the app's sign-ins and audit log entries.",
         ],
     },
+    "pim_eligible_privileged_role": {
+        "why": "A PIM-eligible assignment to a privileged role is dormant, not active, so it "
+               "never shows up in a point-in-time list of role holders - but the principal "
+               "can activate the role whenever it wants. If the eligibility belongs to a "
+               "group, every member inherits it and a group owner can add members, so a "
+               "single low-privileged foothold can reach the role. Activation logs as a "
+               "routine PIM event, not a role assignment, so role-assignment alerts miss it.",
+        "depends_on": None,
+        "steps": [
+            "Confirm the business need for each eligible assignment to a privileged role; "
+            "remove the ones that are not justified.",
+            "Make sure activation is gated: require MFA (phishing-resistant), approval, a "
+            "justification, and a short activation duration.",
+            "For group-based eligibility, treat the group as privileged: lock down its "
+            "membership and ownership (PIM for Groups, approval), and review its owners.",
+            "Alert on role activation events, especially for Critical roles and for service "
+            "principals (apps cannot do MFA on activation).",
+            "Include eligible assignments, not just active ones, in regular access reviews.",
+        ],
+    },
 }
 
 ADMIN_SEVERITY = {"NOT PROTECTED": "Critical", "PARTIAL": "High",
@@ -988,6 +1008,85 @@ def check_app_owner_escalation() -> dict:
     }
 
 
+# --- PIM-eligible privileged roles: the blind spot the active checks can't see ----
+def evaluate_pim_eligible(items: list) -> list:
+    """Pure logic: given RESOLVED PIM-eligible directory-role assignments, flag the ones
+    for a privileged role. Each item:
+      {"principal_type","principal_name","principal_id","role","directoryScopeId"}."""
+    findings = []
+    for it in items:
+        role = it["role"]
+        sev = PRIVILEGED_ROLES.get(role)
+        if sev is None:
+            continue  # non-privileged eligible roles are not flagged
+        via_group = it["principal_type"] == "group"
+        scope = ("tenant-wide" if it.get("directoryScopeId") == "/"
+                 else it.get("directoryScopeId"))
+        findings.append({
+            "role": role,
+            "severity": sev,
+            "principal_type": it["principal_type"],
+            "principal": it.get("principal_name") or it["principal_id"],
+            "scope": scope,
+            "via_group": via_group,
+            "action": "Review",
+            "why_now": ("eligible via a group: every group member can activate this role, "
+                        "and a group owner can add members"
+                        if via_group else "the principal can activate this role at any time"),
+            "remediation_keys": ["pim_eligible_privileged_role"],
+        })
+    findings.sort(key=lambda f: (f["severity"] != "Critical", f["role"], f["principal"]))
+    return findings
+
+
+def check_pim_eligible() -> dict:
+    """DETERMINISTIC CHECK: principals PIM-ELIGIBLE for a privileged directory role.
+    Eligible assignments live at roleEligibilityScheduleInstances - a different endpoint
+    from roleAssignments - and are invisible to the active-assignment checks, yet the
+    principal can activate the role at will."""
+    defs = graph_get("/roleManagement/directory/roleDefinitions?$select=id,displayName")
+    if "error" in defs:
+        return defs
+    role_name = {d["id"]: d["displayName"] for d in defs["value"]}
+
+    inst = graph_get("/roleManagement/directory/roleEligibilityScheduleInstances"
+                     "?$select=principalId,roleDefinitionId,directoryScopeId,memberType")
+    if "error" in inst:
+        return inst  # fail closed (403 = app lacks RoleEligibilitySchedule.Read.Directory)
+
+    items = []
+    for e in inst["value"]:
+        p = resolve_principal(e["principalId"])
+        ptype, pname = p.get("type", "unknown"), p.get("name")
+        if ptype.startswith("unknown"):  # resolve_principal does not try groups
+            g = graph_get(f"/groups/{e['principalId']}?$select=displayName")
+            if "value" in g:
+                ptype, pname = "group", g["value"][0].get("displayName")
+        items.append({
+            "principal_type": ptype,
+            "principal_name": pname,
+            "principal_id": e["principalId"],
+            "role": role_name.get(e["roleDefinitionId"], f"unknown role {e['roleDefinitionId']}"),
+            "directoryScopeId": e.get("directoryScopeId"),
+        })
+
+    findings = evaluate_pim_eligible(items)
+    return {
+        "check": "Principals eligible (PIM) for a privileged directory role",
+        "method": "Computed in code from roleEligibilityScheduleInstances (ELIGIBLE, not "
+                  "active). These never appear in roleAssignments, so the active-assignment "
+                  "checks do not see them. Not checked: PIM for Groups eligible "
+                  "ownership/membership (needs PrivilegedEligibilitySchedule.Read.AzureADGroup), "
+                  "activation requirements (MFA/approval/duration), and eligibility scoped to "
+                  "administrative units.",
+        "eligible_total": len(inst["value"]),
+        "flagged": len(findings),
+        "findings": findings,
+        "remediation": ({"pim_eligible_privileged_role":
+                         REMEDIATION["pim_eligible_privileged_role"]} if findings else {}),
+    }
+
+
 # --- 2. The "menu" the model sees --------------------------------------------
 TOOLS = [
     {
@@ -1150,6 +1249,21 @@ TOOLS = [
                        "additionalProperties": False},
         "strict": True,
     },
+    {
+        "type": "function",
+        "name": "check_pim_eligible",
+        "description": (
+            "AUTHORITATIVE CHECK: finds principals (users, service principals, or groups) "
+            "that are PIM-ELIGIBLE for a privileged Microsoft Entra directory role. Eligible "
+            "assignments are not active and do not appear in roleAssignments, so the other "
+            "checks miss them, but the principal can activate the role at any time. Always "
+            "use this for questions about PIM, eligible roles, just-in-time admin, or dormant "
+            "privilege."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+        "strict": True,
+    },
 ]
 
 # --- 3. Allowlist: only these functions can ever run --------------------------
@@ -1165,6 +1279,7 @@ AVAILABLE = {
     "check_global_admin_count": check_global_admin_count,
     "check_app_owner_escalation": check_app_owner_escalation,
     "check_privileged_service_principals": check_privileged_service_principals,
+    "check_pim_eligible": check_pim_eligible,
 }
 
 # --- 3b. Code prints check results itself (the LLM can't drop or alter them) --
@@ -1246,6 +1361,13 @@ def print_check_result(name: str, result: dict) -> None:
                       f"(expiry {', '.join(c['secret_expiry_dates']) or '-'}), "
                       f"certificates: {c['certificates']}")
         print(f"  [code] Owners: {result.get('count_by_owner')}")
+    elif name == "check_pim_eligible":
+        print(f"  [code] Eligible assignments: {result['eligible_total']}  "
+              f"privileged & flagged: {result['flagged']}")
+        for i, f in enumerate(result["findings"], 1):
+            print(f"  [code] PIM-{i:02d} {f['severity']:<8} {f['role']}  <- "
+                  f"{f['principal_type']}: {f['principal']} ({f['scope']})")
+            print(f"  [code]        {f['why_now']}")
     method = result.get("method") or ""
     if "Not checked:" in method:  # limits are printed by code, so the LLM can't drop them
         limits = method.split("Not checked:", 1)[1].split(". ")[0].strip().rstrip(".")
@@ -1264,7 +1386,7 @@ def print_check_result(name: str, result: dict) -> None:
 # registration) comes before F-002 (MFA enforcement), matching depends_on.
 REPORT_CHECKS = [
     "check_admin_mfa_registration", "check_admin_ca_coverage", "check_legacy_auth_blocked",
-    "check_security_defaults", "check_global_admin_count",
+    "check_security_defaults", "check_global_admin_count", "check_pim_eligible",
     "check_privileged_service_principals", "check_app_owner_escalation",
     "check_privileged_groups",
 ]
@@ -1382,6 +1504,15 @@ def build_findings(results: dict) -> list:
             rows.append(_finding(name, f"{r['human_global_admins']} human Global "
                                  "Administrators (guidance: 2 to 4)", r["severity"], "Fix",
                                  r["users"], r["remediation_keys"]))
+
+        elif name == "check_pim_eligible":
+            for f in r["findings"]:
+                ev = [f"eligible for: {f['role']} ({f['scope']})",
+                      f"principal: {f['principal_type']} {f['principal']}",
+                      f["why_now"]]
+                rows.append(_finding(name, f"{f['principal_type'].capitalize()} "
+                                     f"'{f['principal']}' is PIM-eligible for {f['role']}",
+                                     f["severity"], f["action"], ev, f["remediation_keys"]))
 
         elif name == "check_privileged_service_principals":
             for f in r["findings"]:
