@@ -1,5 +1,7 @@
 # Chat with Your Entra
 
+**Author:** Frederico Azevedo · Solo capstone project, Cybersteps IAM bootcamp (Dec 2026)
+
 A read-only AI agent that audits a Microsoft Entra ID tenant for identity-security
 misconfigurations, explains each finding with evidence and a remediation, and generates a
 reproducible audit report. Built as the capstone for a Cybersteps IAM bootcamp and validated
@@ -147,3 +149,8 @@ snapshots/ reports/     # tenant data output (git-ignored)
 Tested against [EntraGoat](https://github.com/semperis/EntraGoat) by Semperis. The recurring
 lesson of the project: keep detection in code, keep the model to explanation, and make an audit
 name what it does not yet check.
+
+## Author
+
+Built by **Frederico Azevedo**, Junior SOC Analyst in training (CompTIA Security+).
+[LinkedIn](https://www.linkedin.com/in/freeazevedo) · [TryHackMe](https://tryhackme.com/p/spibat)
